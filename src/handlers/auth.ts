@@ -8,7 +8,11 @@ import {
   issueToken,
   resolveLoginUser,
 } from "../auth";
-import type { XoAuthenticationToken, XoUser } from "../types";
+import type {
+  CreateAuthTokenBody,
+  XoAuthenticationToken,
+  XoUser,
+} from "../types";
 import { applyFilter, applyLimit } from "../utils";
 
 /**
@@ -17,7 +21,6 @@ import { applyFilter, applyLimit } from "../utils";
  * - `POST /users/:id/authentication_tokens` — HTTP Basic login, returns 201
  *   `{ token: { id, ... } }`. `:id` must be `me` or the user's own id. Also
  *   mounted under `/users/authentication_tokens` (deprecated form).
- * - `GET  /users/me` — the current user for the presented token.
  * - `GET  /users/:id/authentication_tokens` — the user's own tokens (`me` or
  *   their id).
  * - `DELETE /users/me/authentication_tokens/:id` — revoke a token (logout).
@@ -31,14 +34,14 @@ export function registerAuthHandlers(
   // Like XO, the token is created for the authenticated user, whichever
   // method (basic credentials or a token cookie) authenticated the request.
   const createToken = (req: express.Request, res: express.Response) => {
-    const result = authenticateRequest(req, dataStore, config);
+    if (!extractToken(req) && !req.headers.authorization) {
+      return res.status(401).json({ error: "invalid credentials" });
+    }
+    const result = resolveRequestUser(req, dataStore, config);
     if ("status" in result) {
       return res.status(result.status).json({ error: result.error });
     }
     const { user } = result;
-    if (!user) {
-      return res.status(401).json({ error: "invalid credentials" });
-    }
 
     const pathId = req.params.id;
     if (pathId !== undefined && pathId !== "me" && pathId !== user.id) {
@@ -52,15 +55,62 @@ export function registerAuthHandlers(
         );
     }
 
-    const body = (req.body ?? {}) as {
-      description?: string;
-      client?: { id: string };
-    };
+    const body = (req.body ?? {}) as CreateAuthTokenBody;
+
+    // Like XO's `createAuthenticationToken`: these are plain errors there, so
+    // the REST API answers 500.
+    let duration = config.tokenTtlMs;
+    if (body.expiresIn !== undefined) {
+      const parsed = parseDuration(body.expiresIn);
+      if (parsed === undefined) {
+        return res
+          .status(500)
+          .json({ error: `not a valid duration: ${body.expiresIn}` });
+      }
+      if (parsed < 60e3) {
+        return res
+          .status(500)
+          .json({ error: `invalid expiresIn duration: ${body.expiresIn}` });
+      }
+      if (parsed > MAX_TOKEN_VALIDITY_MS) {
+        return res
+          .status(500)
+          .json({ error: `too high expiresIn duration: ${body.expiresIn}` });
+      }
+      duration = parsed;
+    }
+    const now = Date.now();
+
+    // Like XO, a client id is unique per user: a live token with the same
+    // client id is updated (same secret, new description and expiration), an
+    // expired one is replaced by a new token.
+    const clientId = body.client?.id;
+    const previous =
+      clientId === undefined
+        ? undefined
+        : (dataStore
+            .getResource(TOKENS_COLLECTION)
+            .find(
+              (t: XoAuthenticationToken) =>
+                t.user_id === user.id && t.client?.id === clientId,
+            ) as XoAuthenticationToken | undefined);
+    if (previous && previous.expiration > now) {
+      const token = dataStore.updateItem(TOKENS_COLLECTION, previous.id, {
+        description: body.description,
+        expiration: now + duration,
+      });
+      return res.status(201).json({ token });
+    }
+    if (previous) {
+      dataStore.deleteItem(TOKENS_COLLECTION, previous.id);
+    }
+
     const token = issueToken(dataStore, config, {
       user,
       description: body.description,
       client: body.client,
-      now: Date.now(),
+      now,
+      expiration: now + duration,
     });
 
     return res.status(201).json({ token });
@@ -68,15 +118,6 @@ export function registerAuthHandlers(
 
   app.post("/rest/v0/users/authentication_tokens", createToken);
   app.post("/rest/v0/users/:id/authentication_tokens", createToken);
-
-  // Current user for the presented token.
-  app.get("/rest/v0/users/me", (req, res) => {
-    const result = resolveRequestUser(req, dataStore, config);
-    if ("status" in result) {
-      return res.status(result.status).json({ error: result.error });
-    }
-    res.json(result.user);
-  });
 
   // "You can only see your own authentication tokens."
   app.get("/rest/v0/users/:id/authentication_tokens", (req, res) => {
@@ -147,21 +188,29 @@ export function registerAuthHandlers(
  * admin, matching how logins resolve, so the web UI's account panel works
  * without a real login round-trip.
  */
-function resolveRequestUser(
+export function resolveRequestUser(
   req: express.Request,
   dataStore: MockDataStore,
   config: MockAuthConfig,
 ): { user: XoUser } | { status: 400 | 401; error: string } {
   const result = authenticateRequest(req, dataStore, config);
-  if ("user" in result && result.user) {
-    return { user: result.user };
-  }
-
+  const token = extractToken(req);
   const unknownToken =
-    "status" in result && result.status === 401 && extractToken(req) !== null;
-  if (config.allowAny && ("user" in result || unknownToken)) {
-    const user = resolveLoginUser(dataStore, "");
-    if (user) return { user };
+    "status" in result && result.status === 401 && token !== null;
+  const user =
+    "user" in result && result.user
+      ? result.user
+      : config.allowAny && ("user" in result || unknownToken)
+        ? resolveLoginUser(dataStore, "")
+        : undefined;
+
+  if (user) {
+    // Like XO, the token a request presents is one of the user's tokens:
+    // store a static or accept-any token so it is listed (and can be used).
+    if (token && !dataStore.findById(TOKENS_COLLECTION, token)) {
+      issueToken(dataStore, config, { user, id: token, now: Date.now() });
+    }
+    return { user };
   }
 
   return "status" in result
@@ -169,8 +218,32 @@ function resolveRequestUser(
     : { status: 401, error: "invalid credentials" };
 }
 
+// Default `maxTokenValidity` of xo-server's config.toml ('0.5 year').
+const MAX_TOKEN_VALIDITY_MS = 0.5 * 365.25 * 86_400_000;
+
+// Same grammar as the `ms` package that XO's `@vates/parse-duration` uses:
+// a number is milliseconds, a string is "<number> [unit]" ("1 hour", "2d",
+// "60" = 60 ms).
+const DURATION_UNITS: [RegExp, number][] = [
+  [/^(years?|yrs?|y)$/, 365.25 * 86_400_000],
+  [/^(weeks?|w)$/, 7 * 86_400_000],
+  [/^(days?|d)$/, 86_400_000],
+  [/^(hours?|hrs?|h)$/, 3_600_000],
+  [/^(minutes?|mins?|m)$/, 60_000],
+  [/^(seconds?|secs?|s)$/, 1_000],
+  [/^(milliseconds?|msecs?|ms|)$/, 1],
+];
+function parseDuration(value: string | number): number | undefined {
+  if (typeof value === "number") return value;
+  if (typeof value !== "string" || value.length > 100) return undefined;
+  const match = /^(-?(?:\d+)?\.?\d+) *([a-z]*)$/i.exec(value);
+  if (!match) return undefined;
+  const unit = DURATION_UNITS.find(([re]) => re.test(match[2].toLowerCase()));
+  return unit && parseFloat(match[1]) * unit[1];
+}
+
 /** XO's `forbiddenOperation` API error body (`xo-common/api-errors`). */
-function forbiddenOperation(operation: string, reason: string) {
+export function forbiddenOperation(operation: string, reason: string) {
   return {
     error: `forbidden operation: ${operation}`,
     data: { operation, reason },
