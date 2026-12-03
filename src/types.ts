@@ -57,6 +57,44 @@ export type {
   VDI_TYPE,
 } from "@vates/types";
 
+// Mirrored from `XoUser['preferences']` of @vates/types on the
+// mra-rest-otp branch (vatesfr/xen-orchestra#10848).
+export type UserPreferences = {
+  defaultHomeFilters?: { [type: string]: string };
+  filters?: { [type: string]: { [name: string]: string } };
+  sshKeys?: { key: string; title: string }[];
+  xsCredentials?: { apikey: string; username: string };
+  otp?: string;
+};
+
+// Mirrored from `createUser` in @xen-orchestra/rest-api/src/users/user.controller.mts
+export type CreateUserBody = {
+  firstname?: string;
+  lastname?: string;
+  name: string;
+  password: string;
+  permission?: "none" | "admin";
+  username?: string;
+};
+
+// Mirrored from @xen-orchestra/rest-api/src/users/user.type.mts
+export type UpdateUserBody = {
+  firstname?: string;
+  lastname?: string;
+  name?: string;
+  password?: string;
+  permission?: "none" | "admin";
+  preferences?: Omit<UserPreferences, "otp">;
+  username?: string;
+};
+
+// Mirrored from @xen-orchestra/rest-api/src/users/user.controller.mts
+export type CreateAuthTokenBody = {
+  description?: string;
+  client?: { id: string };
+  expiresIn?: string | number;
+};
+
 type CreateVdiParams = Parameters<Xapi["VDI_create"]>;
 export type CreateVdiBody = Omit<CreateVdiParams[0], "SR" | "other_config"> & {
   srId: Branded<"SR">;

@@ -200,14 +200,16 @@ export function issueToken(
     description?: string;
     client?: { id: string };
     now: number;
+    expiration?: number;
+    id?: string;
   },
 ): XoAuthenticationToken {
-  const id = randomBytes(32).toString("base64url");
+  const id = options.id ?? randomBytes(32).toString("base64url");
   const token: XoAuthenticationToken = {
     id,
     user_id: options.user.id,
     created_at: options.now,
-    expiration: options.now + config.tokenTtlMs,
+    expiration: options.expiration ?? options.now + config.tokenTtlMs,
     description: options.description ?? "XO API Simulator token",
     client: options.client ?? { id: "xo-api-sim" },
     last_uses: {},
